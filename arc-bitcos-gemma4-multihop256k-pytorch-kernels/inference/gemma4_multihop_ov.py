@@ -428,7 +428,9 @@ class OpenVINOMultiHopBackend:
             op_sk = by_name[f"L{li}.gqa8_splitk_ukv"]
             op_red = by_name[f"L{li}.gqa8_reduce"]
             if l17_frozen_kv:
-                # Frozen-Memory Multi-Hop L17: re-read Pass-0's EXACT frozen kv_k_17 / kv_v_17 strictly READ-ONLY!
+                # Frozen-Memory Multi-Hop L17: share ONE zero-copy USM Parameter (kv_k_17, kv_v_17)
+                # across Pass 0 (write) and Passes p >= 1 (read-only) — prevents OpenVINO ReadValue
+                # multi-consumer buffer copies (which caused stale reads & 18 tok/s copy overhead!).
                 rv_k = op_sk.input_value(2)
                 rv_v = op_sk.input_value(3)
                 new_sk = cls_map["gl_ro"]([new_qkv.output(0), op_sk.input_value(1), rv_k, rv_v, op_sk.input_value(4)])
@@ -510,15 +512,34 @@ class OpenVINOMultiHopBackend:
         self._copy_rt_precise(op_pf, new_pf)
         return new_pf.output(0)
 
-    def _attach_coda_lora(self, ov, by_name, li, weights, coda_i, lora_alpha) -> None:
+    def _attach_coda_lora(self, ov, by_name, li, weights, coda_i, lora_alpha, coda_scale_f16=None) -> None:
         tag = f"L{li}_coda"
         lp = f"coda.{coda_i}"
         cls_map = self._bundle["classes"]
 
+        def _scale3d(out_val, name_s):
+            if coda_scale_f16 is None:
+                return out_val
+            s3 = ov.opset13.reshape(coda_scale_f16, ov.opset13.constant(np.array([1, 1, 1], dtype=np.int64)), False)
+            m = ov.opset13.multiply(out_val, s3.output(0))
+            m.set_friendly_name(name_s)
+            return m.output(0)
+
+        def _scale2d(out_val, name_s):
+            if coda_scale_f16 is None:
+                return out_val
+            s2 = ov.opset13.reshape(coda_scale_f16, ov.opset13.constant(np.array([1, 1], dtype=np.int64)), False)
+            m = ov.opset13.multiply(out_val, s2.output(0))
+            m.set_friendly_name(name_s)
+            return m.output(0)
+
         op_qkv = by_name[f"L{li}.rms_qkv_nr_osv32"]
         is_global = "Global" in op_qkv.get_type_name()
         qkv_ins = [op_qkv.input_value(i) for i in range(9)]
-        qkv_delta = self._build_qkv_delta_f16(ov, qkv_ins[0], qkv_ins[1], weights, lp, is_global, lora_alpha, None, None, tag)
+        qkv_delta = _scale3d(
+            self._build_qkv_delta_f16(ov, qkv_ins[0], qkv_ins[1], weights, lp, is_global, lora_alpha, None, None, tag),
+            f"{tag}.qkv_scale",
+        )
         new_qkv = (cls_map["qkv_gl"] if is_global else cls_map["qkv_sl"])(qkv_ins + [qkv_delta])
         new_qkv.set_friendly_name(f"{tag}.rms_qkv_add")
         self._copy_rt_precise(op_qkv, new_qkv)
@@ -526,13 +547,20 @@ class OpenVINOMultiHopBackend:
 
         op_o = by_name[f"L{li}.o_i8_osv32"]
         o_targets = list(op_o.output(0).get_target_inputs())
-        new_o = ov.opset13.add(op_o.output(0), self._build_lora_f16(ov, op_o.input_value(0), *fold_lora_ab_eff(weights, f"{lp}.self_attn.o_proj", lora_alpha, None, None), f"{tag}.o_lora"))
+        o_delta = _scale3d(
+            self._build_lora_f16(ov, op_o.input_value(0), *fold_lora_ab_eff(weights, f"{lp}.self_attn.o_proj", lora_alpha, None, None), f"{tag}.o_lora"),
+            f"{tag}.o_scale",
+        )
+        new_o = ov.opset13.add(op_o.output(0), o_delta)
         new_o.set_friendly_name(f"{tag}.o_add")
         for ti in o_targets:
             ti.replace_source_output(new_o.output(0))
 
         op_mgu = by_name[f"L{li}.mgu_geglu"]
-        gu_delta = self._build_gu_delta_f16(ov, op_mgu.input_value(0), weights, lp, lora_alpha, None, None, tag)
+        gu_delta = _scale3d(
+            self._build_gu_delta_f16(ov, op_mgu.input_value(0), weights, lp, lora_alpha, None, None, tag),
+            f"{tag}.gu_scale",
+        )
         new_mgu = cls_map["mgu"]([op_mgu.input_value(0), op_mgu.input_value(1), op_mgu.input_value(2), op_mgu.input_value(3), gu_delta])
         new_mgu.set_friendly_name(f"{tag}.mgu_geglu_add")
         self._copy_rt_precise(op_mgu, new_mgu)
@@ -541,14 +569,19 @@ class OpenVINOMultiHopBackend:
         op_pf = by_name[f"L{li}.post_ffn"]
         op_md = op_pf.input_value(0).get_node()
         md_targets = list(op_md.output(0).get_target_inputs())
-        new_md = ov.opset13.add(op_md.output(0), self._build_lora_f16(ov, op_md.input_value(0), *fold_lora_ab_eff(weights, f"{lp}.mlp.down_proj", lora_alpha, None, None), f"{tag}.md_lora"))
+        md_delta = _scale3d(
+            self._build_lora_f16(ov, op_md.input_value(0), *fold_lora_ab_eff(weights, f"{lp}.mlp.down_proj", lora_alpha, None, None), f"{tag}.md_lora"),
+            f"{tag}.md_scale",
+        )
+        new_md = ov.opset13.add(op_md.output(0), md_delta)
         new_md.set_friendly_name(f"{tag}.md_add")
         for ti in md_targets:
             ti.replace_source_output(new_md.output(0))
 
         op_rmv = by_name[f"L{li}.router_mv"]
         r_la, r_lb = fold_lora_ab_eff(weights, f"{lp}.router.proj", lora_alpha, None, None)
-        new_rmv = cls_map["router"]([op_rmv.input_value(0), op_rmv.input_value(1), op_rmv.input_value(2), self._const_f16(ov, r_la, f"{tag}.router_la"), self._const_f16(ov, r_lb, f"{tag}.router_lb")])
+        r_lb_node = _scale2d(self._const_f16(ov, r_lb, f"{tag}.router_lb"), f"{tag}.router_scale")
+        new_rmv = cls_map["router"]([op_rmv.input_value(0), op_rmv.input_value(1), op_rmv.input_value(2), self._const_f16(ov, r_la, f"{tag}.router_la"), r_lb_node])
         new_rmv.set_friendly_name(f"{tag}.router_mv_add")
         self._copy_rt_precise(op_rmv, new_rmv)
         op_rmv.output(0).replace(new_rmv.output(0))
@@ -584,6 +617,31 @@ class OpenVINOMultiHopBackend:
             weights = {k: (np.ones_like(v) if k.endswith(".weight") else np.zeros_like(v)) for k, v in weights.items()}
 
         by_name = {op.get_friendly_name(): op for op in model.get_ordered_ops()}
+        if l17_frozen_kv:
+            # Expose L17 (core_end - 1) K/V as explicit zero-copy USM Parameters (identical to Sprint 9 L28/L29
+            # expose_shared_kv) so Pass 0 writes and Passes p >= 1 read the exact same GPU USM buffer with
+            # zero OpenVINO ReadValue copy/aliasing hazard!
+            l17_idx = core_end - 1
+            op_sk17 = by_name[f"L{l17_idx}.gqa8_splitk_ukv"]
+            sinks_by_vid = {}
+            for sink in list(model.get_sinks()):
+                if sink.get_type_name() == "Assign":
+                    sinks_by_vid[sink.get_variable_id()] = sink
+            vars_by_vid = {v.get_info().variable_id: v for v in model.get_variables()}
+            for port_i, pname in ((2, f"kv_k_{l17_idx}"), (3, f"kv_v_{l17_idx}")):
+                rv_node = op_sk17.input_value(port_i).get_node()
+                if rv_node.get_type_name() == "ReadValue":
+                    vid = rv_node.get_variable_id()
+                    p_kv = ov.opset13.parameter(rv_node.get_output_partial_shape(0), rv_node.get_output_element_type(0), name=pname)
+                    p_kv.output(0).set_names({pname})
+                    model.add_parameters([p_kv])
+                    op_sk17.input(port_i).replace_source_output(p_kv.output(0))
+                    if vid in sinks_by_vid:
+                        model.remove_sink(sinks_by_vid[vid])
+                    if vid in vars_by_vid:
+                        model.remove_variable(vars_by_vid[vid])
+            by_name = {op.get_friendly_name(): op for op in model.get_ordered_ops()}
+
         anchor = by_name[f"L{core_start - 1}.post_ffn"].output(0)
         s0 = by_name[f"L{core_end - 1}.post_ffn"].output(0)
         coda_entry_targets = list(s0.get_target_inputs())

@@ -79,6 +79,40 @@ inference/run_multihop_ov.py    CLI runner for single Arc A770 inference
 inference/test_multihop_ov_cpu.py OpenVINO IR verification test (CPU-only, no GPU needed)
 ```
 
+## Measured v1 Training Curves & 4-Gate Benchmarks (Dual / Single Intel Arc A770 16 GB)
+
+### Stage 1 & Stage 2 Held-Out Validation (Dual Arc A770, `torch 2.14.1+xpu`)
+
+| Stage | Checkpoint | Held-Out Context / RoPE Offset | `val_ppl` | `val_ce` | `val_kl` (vs Stock) | `val_stop_ce` (`<channel\|>`) |
+|---|---|---|---:|---:|---:|---:|
+| Stage 1 (`<=4k`, 200 steps) | Step 0 (Stock BITCOS) | `<=4k`, `offset=0` | `4.340` | `1.4679` | `0.0000` | `1.3882` |
+| Stage 1 (`<=4k`, 200 steps) | **Step 200 (`ckpt_best`)** | `<=4k`, `offset=0` | **`2.420`** | **`0.8838`** | **`0.2280`** | **`0.0018`** |
+| Stage 2 (`4k–8k`, 100 steps) | Step 0 (Stage 1 Best) | `4k–8k`, **`offset=120,000`** | `1.460` | `0.3785` | `0.3448` | `0.0177` |
+| Stage 2 (`4k–8k`, 100 steps) | Step 50 | `4k–8k`, **`offset=120,000`** | `1.428` | `0.3564` | `0.3241` | `0.0254` |
+| Stage 2 (`4k–8k`, 100 steps) | **Step 100 (`ckpt_best`)** | `4k–8k`, **`offset=120,000`** | **`1.414`** | **`0.3464`** | **`0.3344`** | **`0.0222`** |
+
+### v1 4-Gate Verification on Single Arc A770 16 GB (OpenVINO `2026.4.1`, Full 256k KV)
+
+| Gate / Benchmark | Stock BITCOS (`T=1`) | **v1 Looped (`T=3` / `T=1→T=3→T=1`)** | Notes |
+|---|---|---|---|
+| **Gate 1 — 256k Passkey (`8k → 249,848` tok, No-Think)** | — | **`5 / 5` (`100.0%`)** | `249,848` tok exact passkey, `92.7 tok/s` prefill |
+| **Gate 1 — Multi-Hop 2-Hop & 3-Hop (`32k` & `131k`)** | — | **`4 / 4` (`100.0%`)** | `195–302` think tok, `closed=True`, `33–38 tok/s` |
+| **Gate 4 — Peak VRAM @ `249,848` tok** | `~13.5 GiB` | **`13.95 GiB`** (`T=3`) / **`15.27 GiB`** (Split) | **`0.000 GB` host-RAM spill** on single 16 GB A770 |
+| **Gate 2 — `IFEval-50` (`temp=1.0`, Think ON)** | `96.0%` (`48/50`) | **`94.0%`** (`47/50`) / **`96.25%` instr** (`T=1→T=3→T=1`) | `0` loops, `0` unclosed, `-12%` think tok (`2,940` vs `3,348`); pure `T=3` was `86.0%` |
+| **Gate 2b — `IFEval-50` (`--no-thinking`, `T=3`)** | — | **`76.0%` strict / `80.0%` loose** (`87.5%` instr) | `0` think tok, **`7.96 min`** (`8.4×` faster wall-clock) |
+| **Gate 3 — `LiveCodeBench-50` (`64k` cap, `temp=1.0`)** | **`31 / 50` (`62.0%`)** | **`24 / 50` (`48.0%`)** *(Easy `6/6`, Med `11/19`, Hard `7/25`)* | Solved 3 Hard problems Stock missed (`abc399_f`, `abc400_e`, `3789`); **`16/21` (`76.2%`)** on clean non-looping runs! |
+
+### Additional Negative Results & Root-Cause Findings (Why v1 Missed 26 on LCB-50 → v2 Fix)
+
+1. **OpenVINO Multi-Consumer `ReadValue_kv_k_17` Copy Bug (`18.0 → 73.6 tok/s`, `4.1×` fix):** Sharing an internal `ReadValue` state variable across Pass 0 + Passes `1..2` caused OpenVINO's state planner to copy the `640 MB` `L17` KV buffer per pass (`18.04 tok/s`). Exposing `kv_k_17` / `kv_v_17` as explicit zero-copy USM `Parameter`s jumped `T=3` + Official MTP greedy speed to **`73.55 tok/s`** (`91.1%` MTP).
+2. **Dual-Arc Level Zero `torch.xpu.empty_cache()` `UR_RESULT_ERROR_DEVICE_LOST`:** Variable-length `4k–8k` sequences fragment PyTorch XPU's caching allocator across ~10 steps (`85 → 30 tok/s` WDDM spill on `GPU.0`), yet calling `torch.xpu.empty_cache()` after Dual-GPU AdamW triggers `UR_RESULT_ERROR_DEVICE_LOST` on the next cross-GPU transfer. A clean 10-step process handoff (`--chunk-steps 10`, exit code `42` → 3s WDDM reclaim → `--resume`) held **`80–110 tok/s`** across 8 handoffs with zero crashes.
+3. **Bucket B — Coda-KV Mismatch EOS Loops (`15 / 26 = 58%` of all LCB-50 misses!):** In our v1 3-submodel `T=1 → T=3 → T=1` split (`coda_scale = 1.0` during `T=3` think → `0.0` during `T=1` answer), `L18..L29` wrote KV keys/values with `coda_lora` ON and then read them with `coda_lora` OFF, suppressing `<turn|>` EOS and causing `7.6k–64.5k` answer loops (`Final.\nFinal.` / `(End).\n(End).`).
+   - **Verified on the Dyno (`coda_lora_enabled=False`, zero retraining):** On `LCB #35 (3751)`, answer length dropped **32×** from **`57,655` tok (`fin=length` `Final.` loop)** → **`1,793` tok (`fin=stop`, clean `return k_count + max_gain\n``` ` @ `79.8 tok/s`, `78.9%` MTP)**!
+4. **Bucket A — Unclosed `<channel|>` Thinking Loops (`6 / 26 = 23%` of LCB-50 misses):** Pure SFT had no penalty for long reasoning loops on brutal AtCoder/ARC Hard problems.
+5. **v2 Fix In Progress:**
+   - **Freeze `L18..L29` Coda 100% Stock (`0` Coda LoRA, `38.3 MB` adapter):** Guarantees identical `L18..L29` KV across `T=1` prefill, `T=3` think, and `T=1` + Official MTP answer (eliminates Bucket B + protects stock `T=1` speed).
+   - **Stage 3 Anti-Loop GRPO/DPO (70% Coding unit tests + 30% Math exact verifier + IF/240k replay):** Eliminates Bucket A thinking loops and pushes `LiveCodeBench-50` decisively past Stock's `62.0%`.
+
 ## Quickstart
 
 ```bash
