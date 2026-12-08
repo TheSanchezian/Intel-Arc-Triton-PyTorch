@@ -1,0 +1,103 @@
+Raw output of every test on 1x Intel Arc A770 16 GB (xpu), run from a Triton-enabled shell.
+Commands: python tests\<name>.py --device xpu   (test_moe_hybrid also with --full)
+All six runs completed; every test printed ALL PASS (the bench prints timings only).
+
+=================== test_unpack ===================
+torch 2.14.1+xpu, triton 3.8.0, device Intel(R) Arc(TM) A770 Graphics
+PASS ternary gate_up unpack_group  == torch reference
+PASS ternary gate_up unpack_group2 == torch reference
+PASS ternary gate_up reference == LUT-gather dequant
+PASS ternary down    unpack_group  == torch reference
+PASS ternary down    unpack_group2 == torch reference
+PASS ternary down    reference == LUT-gather dequant
+PASS int4    gate_up unpack_group  == torch reference
+PASS int4    gate_up unpack_group2 == torch reference
+PASS int4    gate_up reference == LUT-gather dequant
+PASS int4    down    unpack_group  == torch reference
+PASS int4    down    unpack_group2 == torch reference
+PASS int4    down    reference == LUT-gather dequant
+
+G=16 experts per call, bf16 output; timed with host readback (mean of 10)
+mode     kind     torch-shift ms  torch-LUT ms  unpack_group ms  unpack_group2 ms  unpack_group2 GB/s (output)
+ternary  gate_up           9.85          2.80             0.65              0.39                327
+ternary  down              5.26          1.59             0.39              0.23                278
+int4     gate_up          10.82          3.97             0.66              0.45                285
+int4     down              5.81          2.24             0.39              0.25                256
+ALL PASS
+
+=================== test_qlin_fused ===================
+torch 2.14.1+xpu, triton 3.8.0, device Intel(R) Arc(TM) A770 Graphics
+PASS int8 [2816,2048] forward == torch (torch.equal)
+PASS int8 [2816,2048] delta-grad relative max err 9.73e-08 <= 1e-5
+PASS int8 [1024,2816] forward == torch (torch.equal)
+PASS int8 [1024,2816] delta-grad relative max err 1.67e-07 <= 1e-5
+PASS w4 [2112,2816] forward == torch (torch.equal)
+PASS w4 [2112,2816] delta-grad relative max err 5.28e-08 <= 1e-5
+PASS w4 [2816,2112] forward == torch (torch.equal)
+PASS w4 [2816,2112] delta-grad relative max err 5.28e-08 <= 1e-5
+
+fwd + bwd per call (host readback, mean of 10)
+kind   N      K      torch ms   fused ms
+int8     2816   2048      1.18      0.51
+int8     1024   2816      0.63      0.59
+w4       2112   2816      1.28      0.73
+w4       2816   2112      1.29      0.55
+ALL PASS
+
+=================== test_rms_fused ===================
+torch 2.14.1+xpu, triton 3.8.0, device Intel(R) Arc(TM) A770 Graphics
+PASS hd=2816 rows=4096 with w: forward == torch (torch.equal)
+PASS hd=2816 rows=4096 with w: grad_x rel max err 6.76e-04 <= 5e-3
+PASS hd=2816 rows=4096 with w: grad_w rel max err 0.00e+00 <= 1e-5
+PASS hd=256 rows=65536 with w: forward == torch (torch.equal)
+PASS hd=256 rows=65536 with w: grad_x rel max err 1.36e-03 <= 5e-3
+PASS hd=256 rows=65536 with w: grad_w rel max err 7.41e-08 <= 1e-5
+PASS hd=256 rows=32768 no w  : forward == torch (torch.equal)
+PASS hd=256 rows=32768 no w  : grad_x rel max err 9.69e-04 <= 5e-3
+PASS hd=512 rows=16384 with w: forward == torch (torch.equal)
+PASS hd=512 rows=16384 with w: grad_x rel max err 1.52e-03 <= 5e-3
+PASS hd=512 rows=16384 with w: grad_w rel max err 0.00e+00 <= 1e-5
+
+fwd + bwd per call (host readback, mean of 10; torch column = plain autograd chain)
+hd     rows    w      torch ms  fused ms
+ 2816    4096 True       4.83     1.81
+  256   65536 True       6.86     2.00
+  256   32768 False      3.00     0.92
+  512   16384 True       3.65     1.06
+ALL PASS
+
+=================== test_moe_hybrid ===================
+torch 2.14.1+xpu, triton 3.8.0, device Intel(R) Arc(TM) A770 Graphics | H=512 I=256 E=32 k=4 T=1024
+PASS ternary: hybrid outputs finite
+PASS ternary: hybrid deterministic (two runs bit-identical)
+PASS ternary: forward          hybrid-vs-fp32 4.60e-03  (grouped-vs-fp32 4.60e-03, hybrid-vs-grouped 0.00e+00, bit-equal to grouped: True)
+PASS ternary: grad_x (hidden)  hybrid-vs-fp32 4.16e-03  (grouped-vs-fp32 4.16e-03, hybrid-vs-grouped 2.67e-05, bit-equal to grouped: False)
+PASS ternary: grad_w (gating)  hybrid-vs-fp32 5.50e-03  (grouped-vs-fp32 5.50e-03, hybrid-vs-grouped 3.77e-07, bit-equal to grouped: False)
+PASS int4: hybrid outputs finite
+PASS int4: hybrid deterministic (two runs bit-identical)
+PASS int4: forward          hybrid-vs-fp32 6.40e-03  (grouped-vs-fp32 6.40e-03, hybrid-vs-grouped 0.00e+00, bit-equal to grouped: True)
+PASS int4: grad_x (hidden)  hybrid-vs-fp32 5.80e-03  (grouped-vs-fp32 5.80e-03, hybrid-vs-grouped 1.19e-04, bit-equal to grouped: False)
+PASS int4: grad_w (gating)  hybrid-vs-fp32 5.82e-03  (grouped-vs-fp32 5.82e-03, hybrid-vs-grouped 0.00e+00, bit-equal to grouped: True)
+ALL PASS
+
+=================== test_moe_hybrid_full ===================
+torch 2.14.1+xpu, triton 3.8.0, device Intel(R) Arc(TM) A770 Graphics | H=2816 I=704 E=128 k=8 T=4096
+PASS ternary: hybrid outputs finite
+PASS ternary: hybrid deterministic (two runs bit-identical)
+PASS ternary: forward          hybrid-vs-fp32 4.01e-03  (grouped-vs-fp32 4.01e-03, hybrid-vs-grouped 0.00e+00, bit-equal to grouped: True)
+PASS ternary: grad_x (hidden)  hybrid-vs-fp32 3.36e-03  (grouped-vs-fp32 3.36e-03, hybrid-vs-grouped 5.91e-05, bit-equal to grouped: False)
+PASS ternary: grad_w (gating)  hybrid-vs-fp32 4.49e-03  (grouped-vs-fp32 4.49e-03, hybrid-vs-grouped 3.33e-05, bit-equal to grouped: False)
+PASS int4: hybrid outputs finite
+PASS int4: hybrid deterministic (two runs bit-identical)
+PASS int4: forward          hybrid-vs-fp32 6.66e-03  (grouped-vs-fp32 6.66e-03, hybrid-vs-grouped 0.00e+00, bit-equal to grouped: True)
+PASS int4: grad_x (hidden)  hybrid-vs-fp32 5.78e-03  (grouped-vs-fp32 5.78e-03, hybrid-vs-grouped 3.78e-04, bit-equal to grouped: False)
+PASS int4: grad_w (gating)  hybrid-vs-fp32 5.55e-03  (grouped-vs-fp32 5.55e-03, hybrid-vs-grouped 2.37e-05, bit-equal to grouped: False)
+ALL PASS
+
+=================== bench_moe_layer ===================
+torch 2.14.1+xpu, triton 3.8.0, device Intel(R) Arc(TM) A770 Graphics
+mode     path     fwd ms   fwd+bwd ms   bwd ms (diff)   peak MiB (fwd+bwd)
+ternary  grouped     70.2       187.3          117.1           1159
+ternary  hybrid      35.6        89.7           54.1            972
+int4     grouped     82.5       214.3          131.8           1429
+int4     hybrid      36.9        90.6           53.8           1160
